@@ -50,7 +50,7 @@ def mock_ai(code):
   const GM_getValue = (key, fallback) => key === 'openrouterKey' ? 'test-only-not-a-real-key' : realGet(key, fallback);
   const GM_xmlhttpRequest = details => {
     const body = JSON.parse(details.data);
-    if (!body.model.endsWith(':free') || Object.values(body.provider.max_price).some(value => value !== 0)) throw new Error('Non-free routing');
+    if (!body.models.every(m => m.endsWith(':free') || m === 'openrouter/free') || Object.values(body.provider.max_price).some(value => value !== 0)) throw new Error('Non-free routing');
     document.documentElement.setAttribute('data-test-ai-request', 'mocked-free-only');
     setTimeout(() => details.onload({status:200,response:{choices:[{message:{content:JSON.stringify({answers:['attercop','clatterfart','natterjack']})}}]}}), 10);
     return {abort(){}};

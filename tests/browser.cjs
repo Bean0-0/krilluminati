@@ -98,7 +98,7 @@ const installer = require('./install-mock.cjs');
   await partyInput.focus();await partyInput.press('Tab');assert.equal(await partyInput.inputValue(),'Painite');
   const aiRequests=await puffer.evaluate(()=>window.__aiTestRequests);
   assert.equal(aiRequests.length,1,'One automatic request per unknown category, not per keystroke');
-  assert.equal(aiRequests[0].model,'dots-studio/dots-3-note-preview:free');
+  assert.ok(aiRequests[0].models.every(m=>m.endsWith(':free')||m==='openrouter/free'));
   assert.equal(aiRequests[0].reasoning.enabled,false);
   assert(!JSON.stringify(await puffer.evaluate(()=>({...localStorage}))).includes('sk-or-'),'No API key in game storage');
   assert.deepEqual(errors,[],'AI integration should have no page errors');

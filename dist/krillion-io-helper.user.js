@@ -97,7 +97,11 @@ function fetchAnswers(prompt, maxLength, cacheKey) {
         anonymous: true, responseType: 'json', timeout: 25000,
         data: JSON.stringify({
           // Random free router can pick mandatory-reasoning models that exhaust the output budget.
-          model: 'dots-studio/dots-3-note-preview:free', stream: false, max_tokens: 1000,
+          // OpenRouter tries these in order, skipping removed (404) or rate-limited (429) ones.
+          // openrouter/free = free-only router, last resort (slower, weaker picks); require_parameters keeps it off mandatory-reasoning models.
+          // ponytail: OpenRouter caps models at 3.
+          models: ['nvidia/nemotron-3.5-super-vl:free', 'google/gemma-4-31b-it:free', 'openrouter/free'],
+          stream: false, max_tokens: 1000,
           reasoning: { enabled: false },
           provider: { require_parameters: true, max_price: { prompt: 0, completion: 0, request: 0 } },
           response_format: { type: 'json_object' },

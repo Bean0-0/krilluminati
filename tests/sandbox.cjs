@@ -30,11 +30,11 @@ function harness({key=testKey,status=200,never=false,fastTimers=false,legacyCach
   const request=h.requests[0],body=JSON.parse(request.data);
   assert.equal(request.url,'https://openrouter.ai/api/v1/chat/completions');
   assert.equal(request.headers.Authorization,`Bearer ${testKey}`);
-  assert.equal(body.model,'dots-studio/dots-3-note-preview:free');
+  assert.ok(body.models.length&&body.models.every(m=>m.endsWith(':free')||m==='openrouter/free'));
   assert.deepEqual(body.reasoning,{enabled:false});
   assert.equal(body.max_tokens,1000);
   assert.deepEqual(body.provider.max_price,{prompt:0,completion:0,request:0});
-  assert(!body.models&&!body.plugins);
+  assert(!body.plugins);
   assert.match(body.messages[0].content,/most common to most niche/);
   assert.match(body.messages[0].content,/already sorted most-common-first/);
   assert(!h.injected.join('').includes(testKey),'Key must not enter injected page code');
