@@ -1,0 +1,25 @@
+name: Sync community answers
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: community-answers
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Bean0-0/krilluminati' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Merge new reports into the data branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node community/publish.cjs
