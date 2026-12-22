@@ -21,7 +21,7 @@ const installer=require('./install-mock.cjs');
   const normal=await fixture(`window.postMessage=()=>{throw new Error('window messaging unavailable');};window.__domMessages=[];const send=document.dispatchEvent.bind(document);document.dispatchEvent=event=>{if(event.type.startsWith('krillion-ai-'))window.__domMessages.push({type:event.type,detail:event.detail});return send(event);};`);
   await normal.root.locator('.candidate').first().waitFor();
   assert.equal(await normal.page.evaluate(()=>window.__aiTestRequests.length),1);
-  assert.match(await normal.root.locator('.candidate').first().innerText(),/Painite.*AI guess/s);
+  assert.match(await normal.root.locator('.candidate').first().innerText(),/painite.*AI guess/s);
   assert.equal(await normal.root.locator('.ai').isDisabled(),false);
   const messages=await normal.page.evaluate(()=>window.__domMessages);
   assert(messages.length>=3&&messages.every(message=>typeof message.detail==='string'),'Only JSON strings cross DOM boundary');

@@ -101,7 +101,7 @@ try:
             "candidates:[...r.querySelectorAll('.candidate')].map(n=>n.textContent)};"
         )
 
-    production = (root / "dist/krillion-io-helper.user.js").read_text()
+    production = (root / "dist/krillion-io-helper.user.js").read_text(encoding="utf-8")
     install(production)
     driver.execute_script("document.querySelector('#krillion-io-tab-helper').shadowRoot.querySelector('.ai').click();")
     WebDriverWait(driver, 5).until(lambda _: "Set OpenRouter key" in ui()["status"])

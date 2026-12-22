@@ -1,12 +1,15 @@
 {
   "name": "krilluminati",
-  "version": "2.4.0",
+  "version": "2.8.0",
   "private": true,
   "description": "Violentmonkey autocomplete for Krillion.io with optional free OpenRouter guesses",
   "scripts": {
-    "build": "python3 build.py",
+    "build": "node -e \"require('node:child_process').execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['build.py'], {stdio: 'inherit'})\"",
     "check": "node --check dist/krillion-io-helper.user.js",
-    "test": "node tests/sandbox.cjs && node tests/loading-regression.cjs && node tests/browser.cjs"
+    "import:answers": "node import-answers.cjs",
+    "test": "npm run build && npm run check && node tests/sandbox.cjs && node tests/loading-regression.cjs && node tests/game-regression.cjs && node tests/sync.cjs",
+    "test:live": "node tests/browser.cjs",
+    "test:community": "node tests/community.cjs"
   },
   "devDependencies": {
     "playwright": "1.64.1"

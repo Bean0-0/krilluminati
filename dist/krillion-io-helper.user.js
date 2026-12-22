@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Krillion.io — Common Tab + Puffer
 // @namespace    local.krillion-io-helper
-// @version      2.4.0
+// @version      2.8.0
 // @description  Daily + Puffer Tab completion. Offline banks, public sheets, and optional free OpenRouter fallback. AI guesses unverified; Enter stays manual.
 // @match        https://krillion.io/*
 // @match        https://www.krillion.io/*
@@ -12,6 +12,9 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @connect      openrouter.ai
+// @connect      api.github.com
+// @connect      raw.githubusercontent.com
+// @connect      krilluminati-community.bnasse2000.chatgpt.site
 // ==/UserScript==
 
 /* Seed attribution: KrillionHQ (2026), Krillion Daily Dive Dataset.
@@ -28,6 +31,221 @@ const channel = `krillion-ai-${crypto.randomUUID()}`;
 const toSandbox = `${channel}:request`, toPage = `${channel}:response`;
 const normalized = value => value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
 const keyName = 'openrouterKey';
+const tiers = new Set(['krillion', 'deepcut', 'rare', 'schooler', 'tooclever', 'plankton']);
+const norm = value => value.normalize('NFKC').toLocaleLowerCase('en')
+  .replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, ' ').trim();
+const valid = (value, limit) => typeof value === 'string' && value.trim() && value.length <= limit
+  && !/[\u0000-\u001f]/.test(value);
+const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+function mergeAnswers(existing, logs) {
+  const banks = new Map();
+  function add({ prompt, source, answers }) {
+    if (!valid(prompt, 400) || !['sheet', 'puffer'].includes(source) || !Array.isArray(answers)) {
+      throw new Error('Invalid answer bank');
+    }
+    const key = JSON.stringify([norm(prompt), source]);
+    for (const row of answers) {
+      if (Array.isArray(row) && row[1] === null) continue;
+      if (!Array.isArray(row) || !valid(row[0], 256) || !tiers.has(row[1])) {
+        throw new Error('Invalid answer or rarity tier');
+      }
+      // Reconstruct just the public fields. Never copy arbitrary data from an export.
+      if (!banks.has(key)) banks.set(key, { prompt: prompt.trim(), source, words: new Map() });
+      banks.get(key).words.set(norm(row[0]), [row[0].trim(), row[1]]);
+    }
+  }
+  existing.forEach(add);
+  for (const data of logs) {
+    if (data?.version !== 2 || (!Array.isArray(data.banks) && !data.learned)) {
+      throw new Error('Expected a Krillion answer log or learned export');
+    }
+    for (const bank of data.banks || []) {
+      if (bank.source === 'sheet' || bank.source === 'puffer') add(bank);
+    }
+    // Also accept the older Export learned format, including pre-log passes.
+    for (const [prompt, words] of Object.entries(data.learned || {})) {
+      add({ prompt, source: 'puffer', answers: Object.values(words) });
+    }
+  }
+  return [...banks].sort(([a], [b]) => compare(a, b)).map(([, { prompt, source, words }]) => ({
+    prompt, source, answers: [...words].sort(([a], [b]) => compare(a, b)).map(([, row]) => row),
+  }));
+}
+
+// Runs in the Violentmonkey sandbox. Only the fixed data branch is writable here.
+const githubURL = 'https://api.github.com/repos/Bean0-0/krilluminati/';
+const answerBranch = 'answer-data';
+const answerPath = 'data/learned-answers.json';
+const githubToken = () => GM_getValue('githubToken', '');
+const syncMode = () => githubToken() ? 'github' : GM_getValue('communitySync', false) === true ? 'community' : '';
+const communityURL = 'https://krilluminati-community.bnasse2000.chatgpt.site/v1/';
+GM_registerMenuCommand('Krillion: toggle community sync', () => {
+  if (githubToken()) {
+    window.alert('Direct GitHub sync is active. Remove the token first to switch to community sync.');
+    return;
+  }
+  const enabled = syncMode() !== 'community';
+  if (enabled && !window.confirm('Share past and future scored categories, answers, sources and rarity tiers publicly, and receive community suggestions? Custom words, chat and AI guesses are excluded.')) return;
+  GM_setValue('communitySync', enabled);
+  post({ kind: 'sync-config', mode: syncMode() });
+  if (enabled) loadCommunity();
+  else window.alert('Community sync disabled. Previously shared data remains public.');
+});
+GM_registerMenuCommand('Krillion: set/remove GitHub sync token', () => {
+  const input = window.prompt('Sync scored prompts, answers and tiers to the PUBLIC Bean0-0/krilluminati repository. Enter a fine-grained token for this repository with Contents read/write. Leave blank to disable sync.');
+  if (input === null) return;
+  const token = input.trim();
+  if (token && !/^github_pat_[A-Za-z0-9_]{20,300}$/.test(token)) {
+    window.alert('Expected a fine-grained GitHub token. Existing settings unchanged.');
+    return;
+  }
+  GM_setValue('githubToken', token);
+  GM_setValue('communitySync', false);
+  post({ kind: 'sync-config', mode: syncMode() });
+});
+
+function communityRequest(route, body, permit) {
+  return new Promise((resolve, reject) => {
+    const fail = () => reject(new Error('Community sync unavailable'));
+    const reading = route === 'download';
+    GM_xmlhttpRequest({
+      url: reading ? 'https://raw.githubusercontent.com/Bean0-0/krilluminati/answer-data/data/community-answers.json'
+        : communityURL + route,
+      method: reading ? 'GET' : 'POST', anonymous: true, timeout: 15000, responseType: 'json',
+      headers: reading ? {} : { 'Content-Type': 'application/json', 'X-Krilluminati': '1',
+        ...(permit ? { 'X-Upload-Permit': permit } : {}) },
+      data: reading ? undefined : JSON.stringify(body),
+      onload(result) {
+        if (result.status !== 200) return fail();
+        try { resolve(typeof result.response === 'string' ? JSON.parse(result.response) : result.response); }
+        catch { fail(); }
+      },
+      onerror: fail, ontimeout: fail, onabort: fail,
+    });
+  });
+}
+
+async function loadCommunity() {
+  if (syncMode() !== 'community') return;
+  try {
+    const data = await communityRequest('download');
+    if (syncMode() !== 'community' || data?.version !== 1 || !Array.isArray(data.banks)) return;
+    const banks = mergeAnswers([], [{ version: 2, banks: data.banks }]);
+    post({ kind: 'community', banks });
+  } catch { /* Local suggestions and uploads work independently of the public feed. */ }
+}
+
+async function submitCommunity(banks) {
+  const rows = banks.flatMap(({ prompt, source, answers }) => answers.map(([answer, tier]) => ({ prompt, source, answer, tier })));
+  if (rows.length > 50) throw new Error('Community batch too large');
+  const { token } = await communityRequest('permit', {});
+  if (typeof token !== 'string' || !/^[a-f0-9-]{36}$/.test(token) || syncMode() !== 'community') throw new Error('No permit');
+  const result = await communityRequest('answers', { rows }, token);
+  if (!result?.ok || result.received !== rows.length) throw new Error('Unconfirmed submission');
+}
+
+function githubRequest(token, method, path, body, raw = false) {
+  return new Promise((resolve, reject) => {
+    if (!token || token !== githubToken()) return reject(new Error('GitHub sync disabled'));
+    let control;
+    const deadline = setTimeout(() => {
+      reject(new Error('GitHub timed out'));
+      try { control?.abort?.(); } catch {}
+    }, 21000);
+    const fail = () => { clearTimeout(deadline); reject(new Error('GitHub connection failed')); };
+    try {
+      control = GM_xmlhttpRequest({
+        method, url: githubURL + path, anonymous: true, timeout: 20000, responseType: 'json',
+        headers: {
+          Authorization: 'Bearer ' + token,
+          Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+          'Content-Type': 'application/json', 'Cache-Control': 'no-cache',
+        },
+        data: body === undefined ? undefined : JSON.stringify(body),
+        onload(result) {
+          clearTimeout(deadline);
+          const status = result.status;
+          if (status === 404 && method === 'GET' && path === 'git/ref/heads/' + answerBranch) return resolve(null);
+          if (status < 200 || status >= 300) {
+            const hint = status === 401 ? 'check token' : status === 403 ? 'check permissions or rate limit'
+              : status === 409 || status === 422 ? 'will recheck branch' : 'retrying';
+            return reject(new Error(`GitHub ${status} (${hint})`));
+          }
+          try {
+            const data = typeof result.response === 'string' ? JSON.parse(result.response) : result.response;
+            if (!data || typeof data !== 'object') throw new Error();
+            resolve(data);
+          } catch { reject(new Error('Invalid GitHub response')); }
+        },
+        onerror: fail, onabort: fail, ontimeout: fail,
+      });
+    } catch { fail(); }
+  });
+}
+
+function objectId(value) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{40,64}$/.test(value)) throw new Error('Invalid GitHub object');
+  return value;
+}
+
+async function publishAnswers(token, banks) {
+  const request = (...args) => githubRequest(token, ...args);
+  const ref = await request('GET', 'git/ref/heads/' + answerBranch);
+  const parent = ref && objectId(ref.object?.sha);
+  // Read the exact commit we will build on, including for datasets larger than 1 MB.
+  const existing = parent ? await request('GET', 'contents/' + answerPath + '?ref=' + parent, undefined, true) : [];
+  if (!Array.isArray(existing)) throw new Error('Unexpected GitHub dataset');
+  const merged = mergeAnswers(existing, [{ version: 2, banks }]);
+  if (JSON.stringify(merged) === JSON.stringify(existing)) return;
+  const base = parent && await request('GET', 'git/commits/' + parent);
+  const tree = await request('POST', 'git/trees', {
+    ...(base ? { base_tree: objectId(base.tree?.sha) } : {}),
+    tree: [{ path: answerPath, mode: '100644', type: 'blob', content: JSON.stringify(merged, null, 2) + '\n' }],
+  });
+  const identity = { name: 'Krilluminati Sync', email: 'sync@krilluminati.invalid' };
+  const commit = await request('POST', 'git/commits', {
+    message: 'Sync scored Krillion answers', tree: objectId(tree.sha), parents: parent ? [parent] : [],
+    author: identity, committer: identity,
+  });
+  const sha = objectId(commit.sha);
+  // A stale update fails instead of overwriting another tab's commit. Retry from the new tip.
+  const updated = parent
+    ? await request('PATCH', 'git/refs/heads/' + answerBranch, { sha, force: false })
+    : await request('POST', 'git/refs', { sha, ref: 'refs/heads/' + answerBranch });
+  if (updated.object?.sha !== sha) throw new Error('GitHub update unconfirmed');
+}
+
+let publishing = false;
+document.addEventListener(channel + ':sync', async event => {
+  if (typeof event.detail !== 'string' || event.detail.length > 4000000) return;
+  let value;
+  try { value = JSON.parse(event.detail); } catch { return; }
+  const { id, banks, mode } = value || {};
+  if (typeof id !== 'string' || id.length > 80 || !Array.isArray(banks) || !banks.length) return;
+  const reply = error => post({ kind: 'synced', id, ok: !error, error });
+  if (!mode || mode !== syncMode()) return reply('Sync settings changed. Reload this tab.');
+  const community = mode === 'community';
+  const next = community ? 'communityNextSync' : 'githubNextSync';
+  if (publishing || Date.now() < GM_getValue(next, 0)) return reply(community ? 'Community sync queued' : 'GitHub sync queued');
+  let scored;
+  try {
+    // Treat all page data as untrusted. Rebuild the exact allowed schema before sending.
+    scored = mergeAnswers([], [{ version: 2, banks }]);
+    if (!scored.length) return reply('No scored answers');
+  } catch { return reply('Invalid answer data'); }
+  publishing = true;
+  GM_setValue(next, Date.now() + (community ? 5000 : 60000));
+  try {
+    if (community) await submitCommunity(scored);
+    else await publishAnswers(githubToken(), scored);
+    reply('');
+  } catch (error) {
+    // Never pass raw network responses or credentials back to the page.
+    reply(community ? 'Community sync queued, retrying' : error.message?.startsWith('GitHub ') ? error.message : 'GitHub sync failed');
+  } finally { publishing = false; }
+});
+
 const cacheName = 'openrouterCache:v3';
 let cache = GM_getValue(cacheName, {});
 if (!cache || typeof cache !== 'object' || Array.isArray(cache)) cache = {};
@@ -168,8 +386,10 @@ function inject() {
   const root = document.documentElement;
   if (!root) return false;
   const script = document.createElement('script');
-  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, ...config() })});`;
+  const sync = typeof syncMode === 'function' ? syncMode() : '';
+  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, sync, ...config() })});`;
   root.append(script); script.remove();
+  if (sync === 'community') loadCommunity();
   return true;
 }
 if (!inject()) {
@@ -189,8 +409,16 @@ if (!inject()) {
   const norm = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase('en')
     .replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, ' ').trim();
   const offline = new Map(SEED.map(([text, date, answers]) => [norm(text), { text, date, answers }]));
-  const sheets = new Map(), games = new Map(), requests = new Map(), failures = new Map();
+  const imported = new Map();
+  const communityAnswers = new Map();
+  for (const { prompt, source, answers } of []) {
+    const key = norm(prompt);
+    if (!imported.has(key)) imported.set(key, {});
+    imported.get(key)[source] = answers;
+  }
+  const sheets = new Map(), games = new Map(), requests = new Set(), failures = new Map();
   const popularity = new Map(), usedByCategory = new Map(), badByCategory = new Map();
+  const passesByCategory = new Map();
   const originalFetch = window.fetch;
   let state;
   try { state = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch {}
@@ -200,6 +428,198 @@ if (!inject()) {
   let activeInput = null, activePrompt = '', activeToken = '', activeMode = '', activeGame = null;
   let rows = [], selection = -1, cycle = null, applying = false, scheduled = false;
   let hidden = false, collapsed = false, revision = 0, lastSignature = '';
+  let ranked = null;
+    // Keep the complete answer log separate from the size-limited autocomplete preferences.
+  // Write all answers for a prompt together, without overwriting other tabs' observations.
+  let logWarning = false;
+  function warnLog() {
+    logWarning = true;
+    changed();
+  }
+  const logDB = new Promise((resolve, reject) => {
+    const request = indexedDB.open('krillion-helper-answers', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('banks');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = request.onblocked = () => reject();
+  }).catch(() => { warnLog(); return null; });
+
+  // IndexedDB is the durable queue. Old local receiver acknowledgements do not prove a GitHub write.
+  const syncQueue = new Map();
+  let syncTimer, syncRunning = false, syncError = '';
+  const shareable = value => !/[\p{Cc}\p{Cf}]|https?:\/\/|www\.|github_pat_|ghp_|sk-or-|\S+@\S+\.\S+/iu.test(value.normalize('NFKC'));
+  function queueBank(key, bank) {
+    if (!BRIDGE.sync || !bank || bank[BRIDGE.sync + 'Synced'] || !['sheet', 'puffer'].includes(bank.source)) return;
+    if (typeof bank.prompt !== 'string' || !bank.prompt.trim() || bank.prompt.length > 400 || !shareable(bank.prompt) || norm(bank.prompt).length > 400) return;
+    const answers = bank.answers.filter(([answer, tier]) => typeof answer === 'string' && answer.trim() && answer.length <= 256
+      && shareable(answer) && norm(answer).length <= 256 && typeof tier === 'string' && Object.hasOwn(SCORES, tier))
+      .map(([answer, tier]) => [answer, tier]);
+    if (!answers.length) return;
+    syncQueue.set(JSON.stringify(key), { key, bank, answers, offset: 0 });
+    if (!syncTimer && !syncRunning) {
+      syncTimer = setTimeout(flushAnswers, 5000);
+      changed();
+    }
+  }
+  async function resumeSync() {
+    const db = await logDB;
+    if (!db || !BRIDGE.sync) return;
+    const store = db.transaction('banks').objectStore('banks');
+    const keys = store.getAllKeys();
+    keys.onsuccess = () => {
+      for (const key of keys.result) {
+        if (!['sheet', 'puffer'].includes(key[1])) continue;
+        const read = store.get(key);
+        read.onsuccess = () => queueBank(key, read.result);
+      }
+    };
+  }
+  if (BRIDGE.sync) resumeSync();
+  function configureSync(mode) {
+    BRIDGE.sync = ['github', 'community'].includes(mode) ? mode : '';
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    syncError = '';
+    syncQueue.clear();
+    if (BRIDGE.sync) resumeSync();
+    changed();
+  }
+  function sendAnswers(banks) {
+    return new Promise(resolve => {
+      const id = crypto.randomUUID();
+      const finish = error => {
+        clearTimeout(timeout);
+        document.removeEventListener(BRIDGE.toPage, response);
+        resolve(error);
+      };
+      function response(event) {
+        let msg;
+        try { msg = JSON.parse(event.detail); } catch { return; }
+        if (msg?.kind === 'synced' && msg.channel === BRIDGE.channel && msg.id === id) {
+          finish(msg.ok === true ? '' : String(msg.error || 'GitHub sync failed').slice(0, 90));
+        }
+      }
+      const timeout = setTimeout(() => finish('Sync timed out'), BRIDGE.sync === 'community' ? 35000 : 130000);
+      document.addEventListener(BRIDGE.toPage, response);
+      document.dispatchEvent(new CustomEvent(BRIDGE.channel + ':sync', {
+        detail: JSON.stringify({ id, mode: BRIDGE.sync, banks }),
+      }));
+    });
+  }
+  async function flushAnswers() {
+    syncTimer = null;
+    syncRunning = true;
+    try {
+      const db = await logDB;
+      // Batch prompts into a single commit, bounding even unusually long Unicode answers.
+      const banks = [], sent = [];
+      const mode = BRIDGE.sync;
+      let remaining = mode === 'community' ? 50 : 6000;
+      for (const [name, entry] of syncQueue) {
+        const { bank, answers, offset } = entry;
+        const batch = answers.slice(offset, offset + remaining);
+        banks.push({ prompt: bank.prompt, source: bank.source, answers: batch });
+        sent.push({ name, entry, count: batch.length });
+        remaining -= batch.length;
+        if (!remaining || banks.length >= 200) break;
+      }
+      const error = await sendAnswers(banks);
+      if (mode !== BRIDGE.sync) return;
+      syncError = error;
+      if (syncError) return;
+      for (const { name, entry, count } of sent) {
+        if (syncQueue.get(name) !== entry) continue;
+        entry.offset += count;
+        if (entry.offset < entry.answers.length) continue;
+        const { key, bank } = entry;
+        syncQueue.delete(name);
+        const tx = db.transaction('banks', 'readwrite');
+        tx.onabort = warnLog;
+        const store = tx.objectStore('banks');
+        const read = store.get(key);
+        read.onsuccess = () => {
+          if (read.result && read.result.version === bank.version) store.put({ ...read.result, [mode + 'Synced']: true }, key);
+        };
+      }
+    } catch {
+      syncError = 'Sync failed';
+    } finally {
+      syncRunning = false;
+      if (BRIDGE.sync && syncQueue.size) syncTimer = setTimeout(flushAnswers, BRIDGE.sync === 'community' && !syncError ? 5000 : 60000);
+      changed();
+    }
+  }
+
+  let savedBank = null;
+  async function restoreAnswers(prompt, puffer) {
+    const current = { pending: true };
+    savedBank = current;
+    const db = await logDB;
+    if (savedBank !== current) return;
+    if (!db) { current.pending = false; changed(); return; }
+    try {
+      const tx = db.transaction('banks');
+      const store = tx.objectStore('banks');
+      for (const source of puffer ? ['sheet', 'puffer'] : ['sheet']) {
+        const read = store.get([norm(prompt), source]);
+        read.onsuccess = () => { current[source] = read.result?.answers; };
+      }
+      tx.oncomplete = () => {
+        current.pending = false;
+        if (savedBank === current) changed();
+      };
+      tx.onabort = () => { current.pending = false; warnLog(); };
+    } catch { current.pending = false; warnLog(); }
+  }
+
+  async function logAnswers(prompt, source, answers) {
+    if (typeof prompt !== 'string' || !prompt.trim() || !answers.length) return;
+    const db = await logDB;
+    if (!db) return;
+    try {
+      const key = [norm(prompt), source];
+      const tx = db.transaction('banks', 'readwrite');
+      tx.onabort = warnLog;
+      const store = tx.objectStore('banks');
+      const read = store.get(key);
+      read.onsuccess = () => {
+        const merged = new Map();
+        for (const row of read.result?.answers || []) merged.set(norm(row[0]), row);
+        for (const row of answers) {
+          const word = norm(row[0]);
+          if (row[1] !== null || !merged.get(word)?.[1]) merged.set(word, row);
+        }
+        const rows = Array.from(merged.values());
+        if (read.result && JSON.stringify(rows) === JSON.stringify(read.result.answers)) return;
+        const bank = { prompt, source, answers: rows, version: crypto.randomUUID() };
+        store.put(bank, key);
+        tx.oncomplete = () => queueBank(key, bank);
+      };
+    } catch { warnLog(); }
+  }
+
+  async function exportAnswers() {
+    const db = await logDB;
+    let banks = [];
+    if (db) {
+      try {
+        // This read queues behind pending writes, including the most recent pass.
+        banks = await new Promise((resolve, reject) => {
+          const tx = db.transaction('banks');
+          const read = tx.objectStore('banks').getAll();
+          tx.oncomplete = () => resolve(read.result);
+          tx.onabort = () => reject(tx.error);
+        });
+      } catch { warnLog(); }
+    }
+    const data = { ...state, banks: banks.map(({ prompt, source, answers }) => ({ prompt, source, answers })) };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'krillion-answers.json';
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   let partyToken = '', partyCategory = '', partyCount = 0;
   const aiAnswers = new Map(), aiTasks = new Map();
   const aiKey = (prompt, limit) => JSON.stringify([norm(prompt), limit]);
@@ -228,11 +648,25 @@ if (!inject()) {
     changed();
   }
   document.addEventListener(BRIDGE.toPage, event => {
-    if (typeof event.detail !== 'string' || event.detail.length > 100000) return;
+    if (typeof event.detail !== 'string' || event.detail.length > 16000000) return;
     let value;
     try { value = JSON.parse(event.detail); } catch { return; }
     if (!value || value.channel !== BRIDGE.channel || value.from !== 'sandbox') return;
-    if (value.kind === 'config') {
+    if (value.kind === 'sync-config') {
+      communityAnswers.clear();
+      configureSync(value.mode);
+    } else if (value.kind === 'community' && BRIDGE.sync === 'community' && Array.isArray(value.banks)) {
+      communityAnswers.clear();
+      for (const bank of value.banks) {
+        if (!Array.isArray(bank?.answers) || typeof bank.prompt !== 'string') continue;
+        const key = norm(bank.prompt);
+        if (!communityAnswers.has(key)) communityAnswers.set(key, new Set());
+        for (const row of bank.answers) {
+          if (typeof row?.[0] === 'string') communityAnswers.get(key).add(row[0]);
+        }
+      }
+      changed();
+    } else if (value.kind === 'config') {
       aiConfig = { hasKey: value.hasKey === true, auto: value.auto === true };
       for (const [key, task] of aiTasks) if (!task.pending && task.error) aiTasks.delete(key);
       changed();
@@ -264,26 +698,31 @@ if (!inject()) {
   }
   function changed() { revision++; schedule(); }
   function remember(prompt, answer, tier) {
-    if (!prompt || typeof answer !== 'string' || answer.length > 256 || !(tier in SCORES)) return;
+    if (!prompt || typeof answer !== 'string' || !answer.trim() || answer.length > 256) return;
+    const scored = typeof tier === 'string' && Object.hasOwn(SCORES, tier);
+    logAnswers(prompt, 'puffer', [[answer, scored ? tier : null]]);
+    if (!scored) return;
     const key = norm(prompt), word = norm(answer);
     const bank = state.learned[key] ||= {};
-    // ponytail: counts every observed pass; a reconnect snapshot can replay and double-count.
     bank[word] = [answer, tier, (Number(bank[word]?.[2]) || 0) + 1];
     const words = Object.keys(bank);
     if (words.length > 300) words.slice(0, words.length - 300).forEach(item => delete bank[item]);
     persist();
   }
-  function mark(map, token, answer) {
-    if (!token || typeof answer !== 'string') return;
+  function mark(map, token, value) {
     if (!map.has(token)) map.set(token, new Set());
-    map.get(token).add(norm(answer));
+    const items = map.get(token);
+    if (items.has(value)) return false;
+    items.add(value);
     if (map.size > 50) map.delete(map.keys().next().value);
+    return true;
   }
 
   function processRoom(tracker, room, events, snapshot) {
     const previous = tracker.room;
     if (previous?.gameId !== room.gameId) { tracker.lastSeq = -1; tracker.eventIndex = null; tracker.categories.clear(); }
     tracker.room = room;
+    let updated = false;
     if (room.category?.text) tracker.categories.set(room.category.index, room.category.text);
     // A fresh snapshot may contain old categories. Do not misattribute earlier pass events.
     if (snapshot && !previous) tracker.eventIndex = null;
@@ -295,21 +734,28 @@ if (!inject()) {
       if (!text) continue;
       const token = JSON.stringify([room.code, room.gameId, tracker.eventIndex]);
       if (event.kind === 'pass' && typeof event.answer === 'string') {
-        mark(usedByCategory, token, event.answer);
+        // Sequence numbers survive a socket reconnect. Keep them only in memory.
+        if (!mark(passesByCategory, token, event.seq)) continue;
+        mark(usedByCategory, token, norm(event.answer));
         remember(text, event.answer, event.tier);
+        updated = true;
       } else if (event.kind === 'reject' && typeof event.text === 'string') {
-        if (event.why === 'repeat') mark(usedByCategory, token, event.text);
-        else if (event.why === 'miss') mark(badByCategory, token, event.text);
+        if (event.why === 'repeat') updated = mark(usedByCategory, token, norm(event.text)) || updated;
+        else if (event.why === 'miss') updated = mark(badByCategory, token, norm(event.text)) || updated;
       }
     }
     tracker.eventIndex = room.category?.index ?? null;
     const route = location.pathname.match(/^\/party\/([A-Z]{4})$/i);
     if (route && route[1].toUpperCase() === String(room.code).toUpperCase()) {
-      partyCategory = room.category?.text || '';
-      partyCount = Number(room.category?.accepted) || 0;
-      partyToken = room.category ? JSON.stringify([room.code, room.gameId, room.category.index]) : '';
+      const category = room.category?.text || '';
+      const count = Number(room.category?.accepted) || 0;
+      const token = room.category ? JSON.stringify([room.code, room.gameId, room.category.index]) : '';
+      if (category !== partyCategory || count !== partyCount || token !== partyToken) updated = true;
+      partyCategory = category;
+      partyCount = count;
+      partyToken = token;
     }
-    changed();
+    if (updated) changed();
   }
   function watchSocket(socket) {
     const tracker = { room: null, lastSeq: -1, eventIndex: null, categories: new Map() };
@@ -343,17 +789,37 @@ if (!inject()) {
 
   function addSheet(source, data) {
     const prompts = Array.isArray(data?.prompts) ? data.prompts : data?.rounds;
-    if (!Array.isArray(prompts)) return;
+    if (!Array.isArray(prompts)) throw new Error('Invalid sheet');
     const sheet = new Map();
     for (const prompt of prompts) {
-      if (typeof prompt.text !== 'string' || !Array.isArray(prompt.answers)) continue;
-      const answers = prompt.answers.filter(item => typeof item.answer === 'string' && item.tier in SCORES)
-        .map(item => [item.answer, item.tier]);
-      sheet.set(norm(prompt.text), { text: prompt.text, answers });
+      if (typeof prompt?.text !== 'string' || !Array.isArray(prompt.answers)) continue;
+      const answers = prompt.answers.filter(item => typeof item?.answer === 'string' && item.answer.trim()
+        && item.answer.length <= 256)
+        .map(item => [item.answer, typeof item.tier === 'string' && Object.hasOwn(SCORES, item.tier) ? item.tier : null]);
+      logAnswers(prompt.text, 'sheet', answers);
+      sheet.set(norm(prompt.text), { text: prompt.text, answers: answers.filter(([, tier]) => tier !== null) });
     }
     sheets.delete(source); sheets.set(source, sheet);
+    failures.delete(source);
     while (sheets.size > 8) sheets.delete(sheets.keys().next().value);
     changed();
+  }
+  function recordPopularity(source, game, value) {
+    if (value?.date !== game.date || !value.prompts || typeof value.prompts !== 'object') return;
+    const byPrompt = new Map();
+    for (const { id, text } of game.prompts) {
+      const counts = value.prompts[id];
+      if (!counts || typeof counts !== 'object' || Array.isArray(counts)) continue;
+      const answers = new Map();
+      for (const [answer, count] of Object.entries(counts)) {
+        if (!Number.isSafeInteger(count) || count <= 0 || !answer.trim() || answer.length > 256 || /[\u0000-\u001f]/.test(answer)) continue;
+        const word = norm(answer);
+        if (!answers.has(word) || answers.get(word)[2] < count) answers.set(word, [answer.trim(), null, count]);
+      }
+      byPrompt.set(id, answers);
+      logAnswers(text, 'popularity', Array.from(answers.values()));
+    }
+    popularity.set(source, byPrompt);
   }
   async function getJSON(path, headers = {}) {
     // Only normal same-origin public/game requests. 402/403 are not retried via alternate routes.
@@ -361,12 +827,15 @@ if (!inject()) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return response.json();
   }
-  function loadSheet(source, headers = {}) {
-    if (requests.has(source)) return requests.get(source);
-    const pending = getJSON(source, headers).then(data => { addSheet(source, data); failures.delete(source); })
-      .catch(error => { failures.set(source, error.message); changed(); });
-    requests.set(source, pending);
-    return pending;
+  async function loadOnce(path, headers, accept, onError) {
+    if (requests.has(path)) return;
+    requests.add(path);
+    try { accept(await getJSON(path, headers)); }
+    catch (error) { onError?.(error); }
+    finally {
+      requests.delete(path);
+      changed();
+    }
   }
   function gameSource(url, data) {
     if (url.pathname === '/api/today' && /^\d{4}-\d{2}-\d{2}$/.test(data.date || '')) {
@@ -382,15 +851,17 @@ if (!inject()) {
   function ingestGame(url, data, headers) {
     const source = gameSource(url, data);
     if (!source || !Array.isArray(data.prompts)) return;
+    const countsPath = url.pathname === '/api/today' && !location.pathname.startsWith('/party')
+      ? `/api/answer-popularity?date=${encodeURIComponent(data.date)}` : null;
     games.delete(source);
-    games.set(source, { source, path: url.pathname, date: data.date, prompts: data.prompts });
-    loadSheet(source, headers);
-    if (url.pathname === '/api/today' && !location.pathname.startsWith('/party')) {
-      getJSON(`/api/answer-popularity?date=${encodeURIComponent(data.date)}`).then(value => {
-        if (value.date === data.date && value.prompts && typeof value.prompts === 'object') popularity.set(source, value.prompts);
-        changed();
-      }).catch(() => {});
+    games.set(source, { source, path: url.pathname, countsPath, prompts: data.prompts });
+    if (!sheets.has(source)) {
+      failures.delete(source);
+      loadOnce(source, headers, value => addSheet(source, value), error => {
+        if (!sheets.has(source)) failures.set(source, error.message);
+      });
     }
+    if (countsPath) loadOnce(countsPath, {}, value => recordPopularity(source, data, value));
     changed();
   }
   // Observe existing game GETs and reveal sheets, without logging credentials or making submissions.
@@ -435,59 +906,88 @@ if (!inject()) {
     return cards.reverse().find(element => element.getClientRects().length)?.textContent.trim() || '';
   }
   function candidates(prompt, puffer, input, context) {
+    // Typing and cycling only change the filter. Keep one ranked bank for the active round.
+    const limit = input.maxLength > 0 ? input.maxLength : (puffer ? 60 : 256);
+    if (ranked && ranked.revision === revision && ranked.limit === limit) return ranked.items;
     const key = norm(prompt), bank = new Map();
     const used = puffer ? usedByCategory.get(activeToken) : null;
     const bad = puffer ? badByCategory.get(activeToken) : null;
-    const maxLength = input?.maxLength > 0 ? input.maxLength : (puffer ? 60 : 256);
+    const counts = context && popularity.get(context.source)?.get(context.prompt.id);
+    const archive = imported.get(key);
+    function addSaved(source, label) {
+      for (const saved of [archive, savedBank]) {
+        saved?.[source]?.forEach(([answer, tier]) => { if (tier) add(answer, tier, label); });
+      }
+    }
     function add(answer, tier, source, seen = null) {
-      if (typeof answer !== 'string' || !answer.trim() || answer.length > maxLength) return;
+      if (typeof answer !== 'string' || !answer.trim() || answer.length > limit) return;
+      // Preserve source spelling in the log. Only completions and their labels use lowercase.
+      answer = answer.toLocaleLowerCase('en');
+      if (answer.length > limit) return;
       const word = norm(answer);
       if (used?.has(word) || bad?.has(word)) return;
       const previous = bank.get(word);
       if (previous && previous.source === 'Puffer ✓') return;
-      const count = context ? popularity.get(context.source)?.[context.prompt.id]?.[answer] : seen;
-      bank.set(word, { answer, tier, score: SCORES[tier] ?? null, source, count: Number.isFinite(count) ? count : null, order: bank.size });
+      const count = seen ?? (tier ? counts?.get(word)?.[2] : null);
+      bank.set(word, { answer, word, tier, score: SCORES[tier] ?? null, source, count: Number.isFinite(count) ? count : null, order: bank.size });
     }
     if (puffer) {
       const seed = offline.get(key);
       seed?.answers.forEach(([answer, tier]) => add(answer, tier, 'daily sample'));
+      addSaved('sheet', 'saved sheet');
       for (const sheet of sheets.values()) sheet.get(key)?.answers.forEach(([answer, tier]) => add(answer, tier, 'daily/pack sheet'));
+      addSaved('puffer', 'saved Puffer ✓');
       Object.values(state.learned[key] || {}).forEach(([answer, tier, seen]) => add(answer, tier, 'Puffer ✓', seen ?? 1));
     } else {
       const live = context && sheets.get(context.source)?.get(key);
-      if (live) live.answers.forEach(([answer, tier]) => add(answer, tier, 'sheet'));
-      else offline.get(key)?.answers.forEach(([answer, tier]) => add(answer, tier, 'daily sample'));
+      if (live?.answers.length) {
+        live.answers.forEach(([answer, tier]) => add(answer, tier, 'verified sheet'));
+      } else {
+        // Submission counts alone can't establish a tier or verify acceptance.
+        counts?.forEach(([answer, , count]) => add(answer, null, 'popularity only', count));
+        if (!bank.size) {
+          offline.get(key)?.answers.forEach(([answer, tier]) => add(answer, tier, 'daily sample'));
+          addSaved('sheet', 'saved sheet');
+        }
+      }
     }
     (Array.isArray(state.custom[key]) ? state.custom[key] : []).forEach(answer => {
       if (!bank.has(norm(answer))) add(answer, null, 'custom ?');
     });
+    if (puffer || !context || !sheets.get(context.source)?.get(key)?.answers.length) {
+      communityAnswers.get(key)?.forEach(answer => {
+        if (!bank.has(norm(answer))) add(answer, null, 'community ?');
+      });
+    }
     const ai = aiAnswers.get(aiKey(prompt, puffer ? 60 : 256)) || [];
     ai.forEach(answer => {
       if (!bank.has(norm(answer))) add(answer, null, 'AI guess ?');
     });
     // AI lists answers common-first, so its position ranks known answers within a tier too.
     const aiRank = new Map(ai.map((answer, index) => [norm(answer), index]));
-    const rank = item => aiRank.get(norm(item.answer)) ?? Infinity;
+    const rank = item => aiRank.get(item.word) ?? Infinity;
     // ponytail: samples/old sheets have no per-answer counts within a tier; shorter, fewer-word answers
     // stand in as "more common". Replace if the game ever publishes per-answer counts for past days.
     const words = item => item.answer.trim().split(/\s+/).length;
     // Least niche first: lowest tier score, then what others said most (daily submission counts / Puffer passes seen).
     // Unscored custom/AI guesses go last in their given order.
-    return Array.from(bank.values()).sort((a, b) => Number(a.score === null) - Number(b.score === null)
-      || (a.score === null && b.score === null ? a.order - b.order : 0)
+    const items = Array.from(bank.values()).sort((a, b) => Number(a.score === null) - Number(b.score === null)
       || a.score - b.score
       || (b.count ?? 0) - (a.count ?? 0)
+      || (a.score === null ? a.order - b.order : 0)
       || Number(b.source === 'Puffer ✓') - Number(a.source === 'Puffer ✓')
       || (rank(a) === rank(b) ? 0 : rank(a) - rank(b))
       || words(a) - words(b) || a.answer.length - b.answer.length
       || a.answer.localeCompare(b.answer, 'en'));
+    ranked = { revision, limit, items };
+    return items;
   }
   function filter(all, query) {
     const prefix = norm(query);
     if (!prefix) return all;
     const start = [], contains = [];
     for (const item of all) {
-      const word = norm(item.answer);
+      const word = item.word;
       if (word.startsWith(prefix)) start.push(item);
       else if (word.includes(prefix)) contains.push(item);
     }
@@ -506,9 +1006,9 @@ if (!inject()) {
   function choose(index) {
     const item = rows[index];
     if (!item) return;
-    const previous = rows.slice(), query = cycle?.query ?? activeInput.value;
+    const query = cycle?.query ?? activeInput.value;
     if (fill(item.answer)) {
-      cycle = { input: activeInput, token: activeToken, rows: previous, index, value: item.answer, query };
+      cycle = { input: activeInput, token: activeToken, index, value: item.answer, query };
       selection = index;
       activeInput.focus();
       render(true);
@@ -530,7 +1030,7 @@ if (!inject()) {
     if (host.dataset.placement !== placement) {
       host.dataset.placement = placement;
       shadow.querySelector('.information').open = !chat;
-      shadow.querySelector('.export').textContent = chat ? 'Export' : 'Export learned';
+      shadow.querySelector('.export').textContent = chat ? 'Export' : 'Export log';
       lastSignature = '';
     }
     return Boolean(chat);
@@ -546,6 +1046,9 @@ if (!inject()) {
     const changedPrompt = input !== activeInput || prompt !== activePrompt || token !== activeToken;
     if (changedPrompt) {
       activeInput = input; activePrompt = prompt; activeToken = token; activeMode = mode;
+      rows = []; ranked = null; lastSignature = '';
+      savedBank = null;
+      if (prompt && input) restoreAnswers(prompt, puffer);
       cycle = null; selection = -1; hidden = false; editor.hidden = true;
       list.scrollTop = 0; host.scrollTop = 0; // New category: show the most common rows first.
       shadow.querySelector('.edit').textContent = 'Add words';
@@ -553,16 +1056,16 @@ if (!inject()) {
     activeGame = contextFor(prompt);
     host.hidden = panel.hidden = !prompt || !input || hidden;
     if (panel.hidden) return;
-    const signature = JSON.stringify([prompt, token, input.value, input.disabled, revision, collapsed, hidden, selection]);
+    const signature = JSON.stringify([prompt, token, input.value, input.disabled, input.readOnly, input.maxLength, revision, collapsed, hidden, selection]);
     if (!force && signature === lastSignature) return;
     lastSignature = signature;
-    const label = embedded ? 'SUGGESTIONS' : `${mode} Tab`;
+    const label = embedded ? 'Suggestions' : `${mode} Tab`;
     heading.textContent = `${label} ${collapsed ? '▸' : '▾'}`;
     shadow.querySelector('.content').hidden = collapsed;
     if (collapsed) return;
     const all = candidates(prompt, puffer, input, activeGame);
-    const loadingSheet = activeGame && requests.has(activeGame.source) && !sheets.has(activeGame.source) && !failures.has(activeGame.source);
-    if (!all.length && !loadingSheet && aiConfig.hasKey && aiConfig.auto) requestAI(prompt, puffer ? 60 : 256);
+    const loading = savedBank?.pending || (activeGame && (requests.has(activeGame.source) || requests.has(activeGame.countsPath)));
+    if (!all.length && !loading && aiConfig.hasKey && aiConfig.auto) requestAI(prompt, puffer ? 60 : 256);
     const currentAIKey = aiKey(prompt, puffer ? 60 : 256);
     const task = aiTasks.get(currentAIKey);
     shadow.querySelector('.ai').disabled = Boolean(task?.pending);
@@ -579,20 +1082,26 @@ if (!inject()) {
     if (cycle && cycle.input === input && cycle.token === token && cycle.value === input.value) {
       rows = filter(all, cycle.query);
       selection = rows.findIndex(item => item.answer === cycle.value);
-      cycle.rows = rows; cycle.index = selection;
+      cycle.index = selection;
     } else { cycle = null; rows = filter(all, input.value); selection = -1; }
     const used = usedByCategory.get(token)?.size || 0;
     status.textContent = `${all.length.toLocaleString()} candidates · ${rows.length.toLocaleString()} matching${puffer ? ` · ${used} observed used` : ''}`;
     if (puffer && norm(partyCategory) === norm(prompt) && partyCount > used) status.textContent += ` / ${partyCount} total`;
     if (storageWarning) status.textContent += ' · storage blocked';
+    if (logWarning) status.textContent += ' · answer log incomplete (storage unavailable)';
+    if (BRIDGE.sync) {
+      const label = BRIDGE.sync === 'community' ? 'Community' : 'GitHub';
+      status.textContent += ' · ' + (syncError || label + (syncQueue.size ? ' sync queued' : ' sync on'));
+    }
     const error = activeGame && failures.get(activeGame.source);
     notes.textContent = puffer
       ? 'Least niche first: lowest score, then answers others passed most. Scores from daily/pack sheets unless marked Puffer ✓. Catalogs may differ. Observed repeats hidden; earlier repeats may be unknown.'
-      : error ? `Live sheet unavailable (${error}); samples only.` : 'Least niche first: lowest score, then highest daily submission count. No auto-submit.';
+      : all[0]?.source === 'popularity only' ? 'Most submissions first. Popularity alone does not confirm acceptance or rarity.'
+      : error ? `Live sheet unavailable (${error}).` : 'Least niche first: lowest score, then highest daily submission count. No auto-submit.';
     list.replaceChildren();
     if (!rows.length) {
       const empty = document.createElement('p');
-      empty.textContent = all.length ? 'No matches. Shorten prefix.' : 'No exact bank match yet. Try AI guesses, add words, or learn from normal Puffer passes.';
+      empty.textContent = all.length ? 'No matches. Shorten prefix.' : loading ? 'Loading suggestions…' : 'No exact bank match yet. Try AI guesses, add words, or learn from normal Puffer passes.';
       list.append(empty);
     }
     const row = index => {
@@ -615,7 +1124,7 @@ if (!inject()) {
       if (item.score !== null && (!best || item.score > best.score || (item.score === best.score && (item.count ?? 0) < (best.count ?? 0)))) rare = index;
     });
     rarest.hidden = rare < 0 || rows.length < 2;
-    rarest.replaceChildren(...(rarest.hidden ? [] : [Object.assign(document.createElement('p'), { textContent: 'RAREST' }), row(rare)]));
+    rarest.replaceChildren(...(rarest.hidden ? [] : [Object.assign(document.createElement('p'), { textContent: 'Rarest' }), row(rare)]));
     const start = Math.max(0, selection - 4);
     rows.slice(start, start + 8).forEach((item, offset) => list.append(row(start + offset)));
     // Keep keyboard selection visible without scrolling chat history or the page.
@@ -645,9 +1154,9 @@ if (!inject()) {
   document.addEventListener('keydown', event => {
     if (!event.target.matches?.(INPUT) || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
     if (event.key === 'Escape') { hidden = true; cycle = null; schedule(); return; }
-    if (!['Tab', 'ArrowDown', 'ArrowUp'].includes(event.key) || event.target.disabled) return;
+    if (!['Tab', 'ArrowDown', 'ArrowUp'].includes(event.key) || event.target.disabled || event.target.readOnly) return;
     hidden = false; collapsed = false; render(true);
-    if (!rows.length) return;
+    if (!rows.length || event.target !== activeInput || panel.hidden) return;
     event.preventDefault(); event.stopImmediatePropagation();
     if (event.repeat) return;
     const backwards = event.key === 'ArrowUp' || (event.key === 'Tab' && event.shiftKey);
@@ -692,9 +1201,9 @@ if (!inject()) {
       :host([data-placement="chat"]) .hint,:host([data-placement="chat"]) .notes,:host([data-placement="chat"]) .credit { font-size:13px; color:#8fa3c4; }
       :host([data-placement="chat"]) textarea { font-family:inherit; font-size:16px; }
     </style><section hidden aria-label="Krillion autocomplete helper">
-      <header><button type="button" class="heading">Common Tab ▾</button><span class="unofficial">UNOFFICIAL</span></header>
+      <header><button type="button" class="heading">Common Tab ▾</button><span class="unofficial">Unofficial</span></header>
       <div class="content"><p class="status"></p><div class="rarest" hidden></div><div class="list"></div>
-      <p class="ai-status notes"></p><div class="tools"><button type="button" class="ai">AI guesses</button><button type="button" class="edit">Add words</button><button type="button" class="export">Export learned</button></div>
+      <p class="ai-status notes"></p><div class="tools"><button type="button" class="ai">AI guesses</button><button type="button" class="edit">Add words</button><button type="button" class="export" title="Download observed answers, rarity tiers, popularity counts and custom words">Export log</button></div>
       <div class="editor" hidden><p>Extra guesses for this exact prompt, one per line. No score implied.</p><textarea aria-label="Custom answers"></textarea><button type="button" class="save">Save</button></div>
       <details class="information" open><summary>Help &amp; data</summary><p class="hint">Tab / Shift+Tab cycle · ↑↓ cycle · Enter stays manual · Esc hides. Click header to fold.</p>
       <p class="notes"></p><p class="credit">Seed: KrillionHQ (2026), <a href="https://github.com/StruggleYang/krillion-dataset" target="_blank" rel="noopener">Daily Dive Dataset</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>. Converted; incomplete samples.</p></details></div>
@@ -714,13 +1223,9 @@ if (!inject()) {
       persist(); cycle = null; selection = -1; editor.hidden = true; shadow.querySelector('.edit').textContent = 'Add words'; changed();
       activeInput?.focus();
     });
-    shadow.querySelector('.export').addEventListener('click', () => {
-      const url = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
-      const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'krillion-puffer-learned.json'; anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    });
+    shadow.querySelector('.export').addEventListener('click', exportAnswers);
     document.body.append(host);
-    new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'class'] });
+    new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'readonly', 'maxlength', 'class'] });
     window.addEventListener('resize', schedule);
     // Backstop for React value-only updates; signature prevents unnecessary shadow DOM rebuilds.
     setInterval(schedule, 500);

@@ -12,3 +12,8 @@ node_modules/
 __pycache__/
 playwright-report/
 test-results/
+krillion-answers*.json
+krillion-puffer-learned*.json
+dist/krillion-io-helper.local.user.js
+.community-site/
+.community-site-build.tar.gz

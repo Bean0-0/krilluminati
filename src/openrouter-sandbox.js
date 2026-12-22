@@ -3,6 +3,7 @@ const channel = `krillion-ai-${crypto.randomUUID()}`;
 const toSandbox = `${channel}:request`, toPage = `${channel}:response`;
 const normalized = value => value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
 const keyName = 'openrouterKey';
+/* GITHUB_SYNC */
 const cacheName = 'openrouterCache:v3';
 let cache = GM_getValue(cacheName, {});
 if (!cache || typeof cache !== 'object' || Array.isArray(cache)) cache = {};
@@ -143,8 +144,10 @@ function inject() {
   const root = document.documentElement;
   if (!root) return false;
   const script = document.createElement('script');
-  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, ...config() })});`;
+  const sync = typeof syncMode === 'function' ? syncMode() : '';
+  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, sync, ...config() })});`;
   root.append(script); script.remove();
+  if (sync === 'community') loadCommunity();
   return true;
 }
 if (!inject()) {
