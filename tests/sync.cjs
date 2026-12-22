@@ -90,14 +90,22 @@ const file = 'data/learned-answers.json';
       const nativeTimeout = window.setTimeout.bind(window);
       window.setTimeout = (fn, ms, ...args) => nativeTimeout(fn, ms === 5000 ? 100 : ms === 60000 ? 400 : ms, ...args);
       const values = new Map();
+      if (sessionStorage.hasOwnProperty('communitySync')) values.set('communitySync', JSON.parse(sessionStorage.communitySync));
       const GM_getValue = (key, fallback) => values.get(key) ?? fallback;
-      const GM_setValue = (key, val) => { if (key !== 'githubNextSync') values.set(key, val); };
+      const GM_setValue = (key, val) => {
+        if (key === 'communitySync') sessionStorage.communitySync = JSON.stringify(val);
+        if (key !== 'githubNextSync' && key !== 'communityNextSync') values.set(key, val);
+      };
       const GM_registerMenuCommand = (name, action) => {
         if (name.includes('GitHub')) window.setToken = action;
         if (name.includes('community sync')) window.toggleCommunity = action;
       };
       const GM_xmlhttpRequest = req => window.github({ url:req.url, method:req.method, headers:req.headers, data:req.data })
-        .then(result => result ? req.onload({status:result[0],response:result[1]}) : req.onerror());
+        .then(result => {
+          if (!result) return req.onerror();
+          req.onload({status:result[0],response:result[1]});
+          if (result[1]?.received) window.uploaded = true;
+        });
       ${script}
     ` });
     const configure = value => page.evaluate(input => { window.prompt = () => input; window.setToken(); }, value);
@@ -111,9 +119,19 @@ const file = 'data/learned-answers.json';
     const synced = async word => {
       await page.waitForFunction(w => window.lastAck === w, word);
     };
+    const shared = page.locator('#krillion-io-tab-helper .list .candidate').filter({ hasText: 'malachite' });
     await page.goto('https://krillion.io/party/KRLP');
+    await shared.waitFor();
+    await status.filter({ hasText: 'Community sync on (public)' }).waitFor();
     await pass('Quartz', 'plankton');
     await status.filter({ hasText: '1 observed used' }).waitFor();
+    await page.waitForFunction(() => window.uploaded);
+    assert.deepEqual(uploads.splice(0), [{ prompt: 'Minerals', source: 'puffer', answer: 'Quartz', tier: 'plankton' }]);
+    await page.evaluate(() => { window.alert = () => {}; window.toggleCommunity(); });
+    await page.reload();
+    await status.waitFor();
+    assert.doesNotMatch(await status.textContent(), /Community sync/);
+    assert.equal(await shared.count(), 0, 'An explicit opt-out survives a reload');
     assert.equal(requests.length, 0);
     await configure(token);
     await status.filter({ hasText: 'GitHub connection failed' }).waitFor();
@@ -153,7 +171,6 @@ const file = 'data/learned-answers.json';
       window.confirm = () => true;
       window.toggleCommunity();
     });
-    const shared = page.locator('#krillion-io-tab-helper .list .candidate').filter({ hasText: 'malachite' });
     await shared.waitFor();
     assert.match(await shared.innerText(), /community \?/);
     await status.filter({ hasText: 'Community sync on' }).waitFor();
@@ -166,7 +183,28 @@ const file = 'data/learned-answers.json';
     await page.waitForTimeout(250);
     assert.equal(uploads.length, 3);
     assert.equal(requests.length, before);
-    console.log('PASS Tokenless community opt-in, public download, isolated upload fields and opt-out.');
+    // Simulate an upgrade from a version with an existing log and no stored preference.
+    await page.evaluate(() => new Promise((resolve, reject) => {
+      sessionStorage.removeItem('communitySync');
+      const open = indexedDB.open('krillion-helper-answers');
+      open.onsuccess = () => {
+        const tx = open.result.transaction('banks', 'readwrite');
+        tx.objectStore('banks').put({ prompt: 'Minerals', source: 'puffer', answers: [['Private', 'rare']] }, ['minerals', 'puffer']);
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+        tx.onabort = () => reject(tx.error);
+      };
+    }));
+    await page.reload();
+    await shared.waitFor();
+    await pass('Beryl', 'rare');
+    await page.waitForFunction(() => window.uploaded);
+    assert.deepEqual(uploads.slice(3), [{ prompt: 'Minerals', source: 'puffer', answer: 'Beryl', tier: 'rare' }]);
+    await status.filter({ hasText: 'Community sync on' }).waitFor();
+    await page.reload();
+    await shared.waitFor();
+    await page.waitForTimeout(250);
+    assert.equal(uploads.length, 4, 'No backfill or duplicate upload on reload');
+    console.log('PASS Community sync defaults on, preserves opt-outs, protects old logs and resumes after reload.');
     assert.deepEqual(errors, []);
     console.log('PASS Standalone GitHub sync: opt-in, no local receiver, offline recovery, new data branch, conflict merge, credential isolation and disable.');
   } finally {

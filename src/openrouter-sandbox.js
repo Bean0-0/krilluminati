@@ -145,7 +145,8 @@ function inject() {
   if (!root) return false;
   const script = document.createElement('script');
   const sync = typeof syncMode === 'function' ? syncMode() : '';
-  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, sync, ...config() })});`;
+  const shareHistory = GM_getValue('communitySync', false) === true;
+  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, sync, shareHistory, ...config() })});`;
   root.append(script); script.remove();
   if (sync === 'community') loadCommunity();
   return true;

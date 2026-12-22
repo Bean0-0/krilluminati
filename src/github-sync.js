@@ -3,7 +3,8 @@ const githubURL = 'https://api.github.com/repos/Bean0-0/krilluminati/';
 const answerBranch = 'answer-data';
 const answerPath = 'data/learned-answers.json';
 const githubToken = () => GM_getValue('githubToken', '');
-const syncMode = () => githubToken() ? 'github' : GM_getValue('communitySync', false) === true ? 'community' : '';
+// An explicit opt-out survives upgrades. Only an explicit opt-in includes old local logs.
+const syncMode = () => githubToken() ? 'github' : GM_getValue('communitySync', true) === true ? 'community' : '';
 const communityURL = 'https://krilluminati-community.bnasse2000.chatgpt.site/v1/';
 GM_registerMenuCommand('Krillion: toggle community sync', () => {
   if (githubToken()) {

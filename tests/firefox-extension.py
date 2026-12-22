@@ -102,6 +102,8 @@ try:
         )
 
     production = (root / "dist/krillion-io-helper.user.js").read_text(encoding="utf-8")
+    # Keep this AI-only fixture off the public community service.
+    production = production.replace("GM_getValue('communitySync', true)", "false")
     install(production)
     driver.execute_script("document.querySelector('#krillion-io-tab-helper').shadowRoot.querySelector('.ai').click();")
     WebDriverWait(driver, 5).until(lambda _: "Set OpenRouter key" in ui()["status"])

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Krillion.io — Common Tab + Puffer
 // @namespace    local.krillion-io-helper
-// @version      2.8.0
-// @description  Daily + Puffer Tab completion. Offline banks, public sheets, and optional free OpenRouter fallback. AI guesses unverified; Enter stays manual.
+// @version      2.8.1
+// @description  Daily + Puffer Tab completion. Public community sync shares new scored answers by default. Turn it off in the Violentmonkey menu. Enter stays manual.
 // @match        https://krillion.io/*
 // @match        https://www.krillion.io/*
 // @run-at       document-start
@@ -529,9 +529,11 @@
     if (puffer && norm(partyCategory) === norm(prompt) && partyCount > used) status.textContent += ` / ${partyCount} total`;
     if (storageWarning) status.textContent += ' · storage blocked';
     if (logWarning) status.textContent += ' · answer log incomplete (storage unavailable)';
+    status.title = BRIDGE.sync === 'community' ? 'New scored answers are public. Turn off community sync in the Violentmonkey menu.' : '';
     if (BRIDGE.sync) {
       const label = BRIDGE.sync === 'community' ? 'Community' : 'GitHub';
       status.textContent += ' · ' + (syncError || label + (syncQueue.size ? ' sync queued' : ' sync on'));
+      if (BRIDGE.sync === 'community') status.textContent += ' (public)';
     }
     const error = activeGame && failures.get(activeGame.source);
     notes.textContent = puffer

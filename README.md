@@ -14,9 +14,11 @@ Suggestions and completions use lowercase. The local log preserves the original 
 
 ## Community sync
 
-Open Violentmonkey on Krillion, choose **Krillion: toggle community sync**, and confirm once. No GitHub account or token is required. Use the same command to turn it off.
+**Community sync is on by default.** Newly logged scored answers, categories, sources, and tiers are shared publicly. No GitHub account or token is required. To turn it off, open Violentmonkey on Krillion and choose **Krillion: toggle community sync**.
 
-**Sharing is optional and public.** Enabling it uploads previously logged and newly observed scored answers, categories, sources, and tiers. The [submission endpoint](https://krilluminati-community.bnasse2000.chatgpt.site) accepts batches of up to 50 answers with one-time upload permits. Custom words, AI guesses, popularity counts, chat, room IDs, and player names stay out. Pending uploads resume on later visits. Turning sync off leaves published history in place.
+Upgrades preserve explicit opt-outs and direct GitHub sync settings. If you never chose a setting, existing local answers stay private. Turning sync back on through the menu asks for confirmation to include your history. Turning it off leaves published entries in place.
+
+The [submission endpoint](https://krilluminati-community.bnasse2000.chatgpt.site) accepts batches of up to 50 answers with one-time upload permits. Custom words, AI guesses, popularity counts, chat, room IDs, and player names stay out. Pending uploads resume on later visits.
 
 The [GitHub workflow](https://github.com/Bean0-0/krilluminati/actions/workflows/community-answers.yml) is scheduled every 15 minutes. It merges reports into [community-answers.json](https://github.com/Bean0-0/krilluminati/blob/answer-data/data/community-answers.json). Community submissions are anonymous and unverified. The helper downloads the shared list when you enable sync or reload Krillion. Suggestions marked **community ?** have no verified score and never override known answers.
 
@@ -43,7 +45,7 @@ The helper saves observed sheet answers and accepted Puffer passes in the curren
 
 ### Direct GitHub sync for maintainers
 
-This separate mode requires repository write access and disables community sync. Most players should use **toggle community sync** above.
+This separate mode requires repository write access and disables community sync. Most players can leave the default settings in place.
 
 1. [Create a fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) with an expiration. Choose **Only select repositories**, select **Bean0-0/krilluminati**, and set **Contents** to **Read and write**. Leave other permissions at their defaults. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
 2. On Krillion, open the Violentmonkey menu and choose **Krillion: set/remove GitHub sync token**. Enter the token there. The script stores it in Violentmonkey and sends it only to the GitHub API.

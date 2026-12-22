@@ -1,6 +1,6 @@
 {
   "name": "krilluminati",
-  "version": "2.8.0",
+  "version": "2.8.1",
   "private": true,
   "description": "Violentmonkey autocomplete for Krillion.io with optional free OpenRouter guesses",
   "scripts": {

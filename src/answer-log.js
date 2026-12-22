@@ -19,7 +19,9 @@
   function queueBank(key, bank) {
     if (!BRIDGE.sync || !bank || bank[BRIDGE.sync + 'Synced'] || !['sheet', 'puffer'].includes(bank.source)) return;
     if (typeof bank.prompt !== 'string' || !bank.prompt.trim() || bank.prompt.length > 400 || !shareable(bank.prompt) || norm(bank.prompt).length > 400) return;
-    const answers = bank.answers.filter(([answer, tier]) => typeof answer === 'string' && answer.trim() && answer.length <= 256
+    // A pre-upgrade bank has no cursor. Its existing rows stay local under the new default.
+    const from = BRIDGE.sync === 'community' && !BRIDGE.shareHistory ? (bank.communityFrom ?? bank.answers.length) : 0;
+    const answers = bank.answers.slice(from).filter(([answer, tier]) => typeof answer === 'string' && answer.trim() && answer.length <= 256
       && shareable(answer) && norm(answer).length <= 256 && typeof tier === 'string' && Object.hasOwn(SCORES, tier))
       .map(([answer, tier]) => [answer, tier]);
     if (!answers.length) return;
@@ -45,6 +47,7 @@
   if (BRIDGE.sync) resumeSync();
   function configureSync(mode) {
     BRIDGE.sync = ['github', 'community'].includes(mode) ? mode : '';
+    BRIDGE.shareHistory = mode === 'community'; // The menu confirmation covers past answers.
     clearTimeout(syncTimer);
     syncTimer = null;
     syncError = '';
@@ -100,13 +103,15 @@
         entry.offset += count;
         if (entry.offset < entry.answers.length) continue;
         const { key, bank } = entry;
+        const ack = mode === 'community' && !BRIDGE.shareHistory
+          ? { communityFrom: bank.answers.length } : { [mode + 'Synced']: true };
         syncQueue.delete(name);
         const tx = db.transaction('banks', 'readwrite');
         tx.onabort = warnLog;
         const store = tx.objectStore('banks');
         const read = store.get(key);
         read.onsuccess = () => {
-          if (read.result && read.result.version === bank.version) store.put({ ...read.result, [mode + 'Synced']: true }, key);
+          if (read.result && read.result.version === bank.version) store.put({ ...read.result, ...ack }, key);
         };
       }
     } catch {
@@ -160,6 +165,8 @@
         const rows = Array.from(merged.values());
         if (read.result && JSON.stringify(rows) === JSON.stringify(read.result.answers)) return;
         const bank = { prompt, source, answers: rows, version: crypto.randomUUID() };
+        // Map preserves insertion order, so new words follow all previously logged words.
+        if (source !== 'popularity') bank.communityFrom = read.result?.communityFrom ?? read.result?.answers.length ?? 0;
         store.put(bank, key);
         tx.oncomplete = () => queueBank(key, bank);
       };

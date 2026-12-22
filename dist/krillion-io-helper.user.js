@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Krillion.io — Common Tab + Puffer
 // @namespace    local.krillion-io-helper
-// @version      2.8.0
-// @description  Daily + Puffer Tab completion. Offline banks, public sheets, and optional free OpenRouter fallback. AI guesses unverified; Enter stays manual.
+// @version      2.8.1
+// @description  Daily + Puffer Tab completion. Public community sync shares new scored answers by default. Turn it off in the Violentmonkey menu. Enter stays manual.
 // @match        https://krillion.io/*
 // @match        https://www.krillion.io/*
 // @run-at       document-start
@@ -78,7 +78,8 @@ const githubURL = 'https://api.github.com/repos/Bean0-0/krilluminati/';
 const answerBranch = 'answer-data';
 const answerPath = 'data/learned-answers.json';
 const githubToken = () => GM_getValue('githubToken', '');
-const syncMode = () => githubToken() ? 'github' : GM_getValue('communitySync', false) === true ? 'community' : '';
+// An explicit opt-out survives upgrades. Only an explicit opt-in includes old local logs.
+const syncMode = () => githubToken() ? 'github' : GM_getValue('communitySync', true) === true ? 'community' : '';
 const communityURL = 'https://krilluminati-community.bnasse2000.chatgpt.site/v1/';
 GM_registerMenuCommand('Krillion: toggle community sync', () => {
   if (githubToken()) {
@@ -387,7 +388,8 @@ function inject() {
   if (!root) return false;
   const script = document.createElement('script');
   const sync = typeof syncMode === 'function' ? syncMode() : '';
-  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, sync, ...config() })});`;
+  const shareHistory = GM_getValue('communitySync', false) === true;
+  script.textContent = `(${pageMain.toString()})(${JSON.stringify({ channel, toSandbox, toPage, sync, shareHistory, ...config() })});`;
   root.append(script); script.remove();
   if (sync === 'community') loadCommunity();
   return true;
@@ -450,7 +452,9 @@ if (!inject()) {
   function queueBank(key, bank) {
     if (!BRIDGE.sync || !bank || bank[BRIDGE.sync + 'Synced'] || !['sheet', 'puffer'].includes(bank.source)) return;
     if (typeof bank.prompt !== 'string' || !bank.prompt.trim() || bank.prompt.length > 400 || !shareable(bank.prompt) || norm(bank.prompt).length > 400) return;
-    const answers = bank.answers.filter(([answer, tier]) => typeof answer === 'string' && answer.trim() && answer.length <= 256
+    // A pre-upgrade bank has no cursor. Its existing rows stay local under the new default.
+    const from = BRIDGE.sync === 'community' && !BRIDGE.shareHistory ? (bank.communityFrom ?? bank.answers.length) : 0;
+    const answers = bank.answers.slice(from).filter(([answer, tier]) => typeof answer === 'string' && answer.trim() && answer.length <= 256
       && shareable(answer) && norm(answer).length <= 256 && typeof tier === 'string' && Object.hasOwn(SCORES, tier))
       .map(([answer, tier]) => [answer, tier]);
     if (!answers.length) return;
@@ -476,6 +480,7 @@ if (!inject()) {
   if (BRIDGE.sync) resumeSync();
   function configureSync(mode) {
     BRIDGE.sync = ['github', 'community'].includes(mode) ? mode : '';
+    BRIDGE.shareHistory = mode === 'community'; // The menu confirmation covers past answers.
     clearTimeout(syncTimer);
     syncTimer = null;
     syncError = '';
@@ -531,13 +536,15 @@ if (!inject()) {
         entry.offset += count;
         if (entry.offset < entry.answers.length) continue;
         const { key, bank } = entry;
+        const ack = mode === 'community' && !BRIDGE.shareHistory
+          ? { communityFrom: bank.answers.length } : { [mode + 'Synced']: true };
         syncQueue.delete(name);
         const tx = db.transaction('banks', 'readwrite');
         tx.onabort = warnLog;
         const store = tx.objectStore('banks');
         const read = store.get(key);
         read.onsuccess = () => {
-          if (read.result && read.result.version === bank.version) store.put({ ...read.result, [mode + 'Synced']: true }, key);
+          if (read.result && read.result.version === bank.version) store.put({ ...read.result, ...ack }, key);
         };
       }
     } catch {
@@ -591,6 +598,8 @@ if (!inject()) {
         const rows = Array.from(merged.values());
         if (read.result && JSON.stringify(rows) === JSON.stringify(read.result.answers)) return;
         const bank = { prompt, source, answers: rows, version: crypto.randomUUID() };
+        // Map preserves insertion order, so new words follow all previously logged words.
+        if (source !== 'popularity') bank.communityFrom = read.result?.communityFrom ?? read.result?.answers.length ?? 0;
         store.put(bank, key);
         tx.oncomplete = () => queueBank(key, bank);
       };
@@ -1089,9 +1098,11 @@ if (!inject()) {
     if (puffer && norm(partyCategory) === norm(prompt) && partyCount > used) status.textContent += ` / ${partyCount} total`;
     if (storageWarning) status.textContent += ' · storage blocked';
     if (logWarning) status.textContent += ' · answer log incomplete (storage unavailable)';
+    status.title = BRIDGE.sync === 'community' ? 'New scored answers are public. Turn off community sync in the Violentmonkey menu.' : '';
     if (BRIDGE.sync) {
       const label = BRIDGE.sync === 'community' ? 'Community' : 'GitHub';
       status.textContent += ' · ' + (syncError || label + (syncQueue.size ? ' sync queued' : ' sync on'));
+      if (BRIDGE.sync === 'community') status.textContent += ' (public)';
     }
     const error = activeGame && failures.get(activeGame.source);
     notes.textContent = puffer
